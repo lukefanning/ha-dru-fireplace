@@ -43,6 +43,10 @@ class DruFireplaceDevice:
         self._last_write = 0.0
         self._ident: tuple[int, int] | None = None
 
+    async def async_disconnect(self) -> None:
+        async with self._lock:
+            await self.unit.disconnect()
+
     async def async_read(self) -> DruData:
         # Serialize reads and writes on the same gateway connection. A timed-out
         # request is retried by the coordinator on a later poll, not immediately.

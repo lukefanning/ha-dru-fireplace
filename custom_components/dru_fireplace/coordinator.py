@@ -5,14 +5,27 @@ from datetime import timedelta
 
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from modbus_connection.exceptions import (
+    AcknowledgeError,
+    GatewayTargetError,
+    ModbusConnectionError,
+    ModbusTimeoutError,
+)
+
 from .const import DOMAIN, SCAN_INTERVAL
 from .device import DruData, DruFireplaceDevice
 
 _LOGGER = logging.getLogger(__name__)
 
-MAX_TRANSIENT_FAILURES = 5
+RECONNECT_AFTER_FAILURES = 2
 MAX_RETRY_INTERVAL = timedelta(minutes=5)
 
+RECOVERABLE_ERRORS = (
+    AcknowledgeError,
+    GatewayTargetError,
+    ModbusConnectionError,
+    ModbusTimeoutError,
+)
 
 class DruCoordinator(DataUpdateCoordinator[DruData]):
     def __init__(self, hass, device: DruFireplaceDevice) -> None:
@@ -23,34 +36,56 @@ class DruCoordinator(DataUpdateCoordinator[DruData]):
     async def _async_update_data(self) -> DruData:
         try:
             data = await self.device.async_read()
-        except Exception as err:
-            error_text = str(err).lower()
-            is_transient_gateway_failure = (
-                "0x0b" in error_text
-                or "response timeout" in error_text
-                or "timed out" in error_text
+
+        except RECOVERABLE_ERRORS as err:
+            self._transient_failures += 1
+
+            self.update_interval = min(
+                SCAN_INTERVAL
+                * (2 ** min(self._transient_failures - 1, 4)),
+                MAX_RETRY_INTERVAL,
             )
 
-            if is_transient_gateway_failure:
-                self._transient_failures += 1
-                # Let the gateway recover instead of repeating an expensive
-                # request every 30 seconds. Restore the normal cadence on success.
-                self.update_interval = min(
-                    SCAN_INTERVAL * (2 ** min(self._transient_failures, 4)),
-                    MAX_RETRY_INTERVAL,
+            _LOGGER.warning(
+                "DRU communication failure #%s: %s; "
+                "next poll in %s",
+                self._transient_failures,
+                err,
+                self.update_interval,
+            )
+
+            if self._transient_failures % RECONNECT_AFTER_FAILURES == 0:
+                _LOGGER.warning(
+                    "Recycling DRU Modbus connection"
                 )
-                if self.data is not None and self._transient_failures <= MAX_TRANSIENT_FAILURES:
-                    _LOGGER.debug(
-                        "Transient DRU communication failure (%s/%s); keeping last valid data; "
-                        "next poll in %s: %s",
-                        self._transient_failures,
-                        MAX_TRANSIENT_FAILURES,
-                        self.update_interval,
-                        err,
+
+                try:
+                    await self.device.async_disconnect()
+                    _LOGGER.info(
+                        "DRU Modbus connection disconnected; "
+                        "will reconnect on next poll"
                     )
-                    return self.data
+
+                except Exception:
+                    _LOGGER.exception(
+                        "Failed to disconnect DRU Modbus connection"
+                    )
+
+            raise UpdateFailed(
+                f"Unable to read DRU fireplace: {err}"
+            ) from err
+
+        except Exception as err:
+            self._transient_failures = 0
+            self.update_interval = SCAN_INTERVAL
 
             raise UpdateFailed(f"Unable to read DRU fireplace: {err}") from err
+
+        if self._transient_failures:
+            _LOGGER.info(
+                "DRU communication recovered after %s failure(s)",
+                self._transient_failures,
+            )
 
         self._transient_failures = 0
         self.update_interval = SCAN_INTERVAL
